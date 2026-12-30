@@ -130,7 +130,8 @@
   // 未授权 → 不扫描、不起播、不建面板、不注册看门狗，只显示联系作者的卡片。
   // ==========================================================================
   // 与 auth-online.js 的 EXPIRE_VERIFY_GRACE_MS / UNKNOWN_EXPIRE_MS 保持一致
-  const LOCAL_EXPIRE_VERIFY_GRACE_MS = 7 * 24 * 3600 * 1000;
+  // v2.2.5：核验窗口由 7 天收紧到 1 天，SW 暂不可达时也不能比后台多放行 6 天
+  const LOCAL_EXPIRE_VERIFY_GRACE_MS = 1 * 24 * 3600 * 1000;
   const LOCAL_UNKNOWN_EXPIRE_MS = 90 * 24 * 3600 * 1000;
   let wasAuthorized = false;
 
@@ -152,7 +153,8 @@
     try {
       chrome.storage.local.get({ apOnlineState: {} }, (r) => {
         const s = (r && r.apOnlineState) || {};
-        const now = Date.now();
+        // v2.2.6：与后台一致，用服务器校准时间判本地期限（本机时钟可能偏十几分钟）
+        const now = Date.now() + (Number(s.serverTimeOffset) || 0);
         let valid = false;
         if (s.token && !s.revoked) {
           if (s.expireAt > 0) {
@@ -244,6 +246,11 @@
     if (r) r.textContent = text;
     const btn = card.querySelector('#ap-lic-btn');
     if (btn) { btn.textContent = busy ? '处理中…' : '激活'; btn.disabled = !!busy; }
+    const trialBtn = card.querySelector('#ap-lic-trial');
+    if (trialBtn) {
+      trialBtn.textContent = busy ? '正在申请…' : '🎁 申请试用（每台设备一次）';
+      trialBtn.disabled = !!busy;
+    }
   }
 
   function showLicenseOverlay(reasonOverride) {
@@ -267,12 +274,17 @@
         '<input class="ap-lic-input" id="ap-lic-input" type="text" placeholder="在线卡密 / 旧版离线码（AVP1 开头）均可" spellcheck="false">' +
         '<button class="ap-lic-btn" id="ap-lic-btn">激活</button>' +
       '</div>' +
-      '<div class="ap-lic-foot">两种授权均可使用：在线卡密激活一次即可，断网不会失效、联网后自动恢复，无需重新激活；旧版离线码（AVP1 开头）无需联网，升级后自动继续有效。</div>';
+      '<div class="ap-lic-trial-row">' +
+        '<button class="ap-lic-trial-btn" id="ap-lic-trial">🎁 申请试用（每台设备一次）</button>' +
+      '</div>' +
+      '<div class="ap-lic-foot">两种授权均可使用：在线卡密激活一次即可，断网不会失效、联网后自动恢复，无需重新激活；旧版离线码（AVP1 开头）无需联网，升级后自动继续有效。没有卡密可先申请试用。</div>';
     (document.body || document.documentElement).appendChild(card);
     const btn = card.querySelector('#ap-lic-btn');
+    const trialBtn = card.querySelector('#ap-lic-trial');
     const input = card.querySelector('#ap-lic-input');
     const doActivate = () => { tryActivate(input ? input.value : ''); };
     if (btn) btn.addEventListener('click', doActivate);
+    if (trialBtn) trialBtn.addEventListener('click', () => requestTrial());
     if (input) {
       input.addEventListener('keydown', (e) => { if (e.key === 'Enter') doActivate(); });
       setTimeout(() => { try { input.focus(); } catch (e) {} }, 50);
@@ -331,6 +343,41 @@
         });
       } catch (e) { finish(null); }
       setTimeout(() => finish({ ok: false, msg: '激活超时，请检查网络后重试' }), 25000);
+    });
+  }
+
+  // v2.2.7 申请试用：后台已实现 apAuthTrial / trial.php，页面提示卡补上入口。
+  // 成功后 applyAuthState() 会撤下卡片并 boot() 启动全部功能，无需刷新页面。
+  function requestTrial() {
+    updateLicenseCard('正在连接授权服务器申请试用，请稍候…', true);
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = (res) => {
+        if (done) return;
+        done = true;
+        if (res && res.ok) {
+          applyAuthState(res.state || {
+            ok: true, mode: 'online', source: 'online', reason: 'ok',
+            msg: res.msg || '试用已开通', appKeyConfigured: true, isTrial: true
+          });
+          resolve(res);
+          return;
+        }
+        let msg = (res && res.msg) || '试用申请失败，请稍后重试';
+        const reason = (res && res.reason) || '';
+        const author = licenseAuthor();
+        if (reason === 'trial-used') msg += '，请购买卡密或联系 ' + (author.name || '作者') + (author.contact ? '（' + author.contact + '）' : '');
+        else if (reason === 'clock-skew') msg += '，请开启系统「自动设置时间」后重试';
+        updateLicenseCard(msg, false);
+        resolve(res || { ok: false, msg: msg });
+      };
+      try {
+        chrome.runtime.sendMessage({ type: 'apAuthTrial' }, (res) => {
+          void chrome.runtime.lastError;
+          finish(res || null);
+        });
+      } catch (e) { finish(null); }
+      setTimeout(() => finish({ ok: false, msg: '试用申请超时，请检查网络后重试' }), 25000);
     });
   }
 

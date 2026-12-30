@@ -50,6 +50,15 @@ const licBox = document.getElementById('licBox');
 const licStatus = document.getElementById('licStatus');
 const licInput = document.getElementById('licInput');
 const licMeta = document.getElementById('licMeta');
+const licTrialRow = document.getElementById('licTrialRow');
+const licTrialBtn = document.getElementById('licTrial');
+const licTrialNote = document.getElementById('licTrialNote');
+const TRIAL_NOTE_DEFAULT = '还没有卡密？可先申请试用，体验全部功能。';
+let trialMsg = '';
+
+function renderTrialNote() {
+  if (licTrialNote) licTrialNote.textContent = trialMsg || TRIAL_NOTE_DEFAULT;
+}
 
 function authorText() {
   const a = (typeof APLicense !== 'undefined' && APLicense && APLicense.AUTHOR) ? APLicense.AUTHOR : { name: '', contact: '' };
@@ -65,8 +74,10 @@ function fmtExpire(ms) {
 
 function renderLicense(state, note) {
   const st = state || { ok: false, mode: 'none', msg: '未授权：请输入授权卡密' };
+  if (licTrialRow) licTrialRow.hidden = !!st.ok;   // 已授权（含试用期）不再显示申请入口
   if (st.ok) {
     licBox.classList.add('ok');
+    trialMsg = '';
     const icon = st.mode === 'disconnected' ? '📴'
       : (st.mode === 'grace' ? '📶' : (st.mode === 'offline' ? '🔑' : '✅'));
     licStatus.textContent = icon + ' ' + (st.msg || '授权有效');
@@ -79,6 +90,7 @@ function renderLicense(state, note) {
     if (st.remainDays) detail += '<br>剩余：约 ' + st.remainDays + ' 天';
     if (st.deviceId) detail += '<br>设备码：' + escapeHtml(String(st.deviceId).slice(0, 12));
     detail += '<br>程序级授权：全部功能 · 全部已支持网站';
+    if (st.isTrial) detail += '<br>授权类型：<b>试用授权</b>（到期后请购买正式卡密）';
     detail += '<br>清除本机授权会同时移除在线卡密与旧版离线码';
     if (st.cloud && st.cloud.announcements && st.cloud.announcements.length) {
       const a = st.cloud.announcements[0];
@@ -112,6 +124,7 @@ function renderLicense(state, note) {
       '<br>购买请联系 <b>' + escapeHtml(authorText()) + '</b>' +
       '<br>两种授权均可使用：<b>在线卡密</b>由后台签发（激活一次即可，断网不失效、联网自动恢复），<b>旧版离线码</b>以 AVP1 开头（无需联网，升级后自动继续有效）。' +
       (st.appKeyConfigured === false ? '<br>⚠️ 本版本尚未配置 AppKey，请联系作者获取可激活版本。' : '');
+    renderTrialNote();
   }
   if (note) licStatus.textContent += '（' + note + '）';
 }
@@ -180,6 +193,44 @@ document.getElementById('licActivate').addEventListener('click', () => {
     });
   } catch (e) { finish(null); }
   setTimeout(() => finish({ ok: false, msg: '激活超时，请检查网络' }), 25000);
+});
+
+// 申请试用（v2.2.7）：服务端「允许试用」开启后，每设备可免卡密试用一次。
+// 协议全部在后台 auth-online.js / background.js，弹窗只负责发起与展示结果。
+if (licTrialBtn) licTrialBtn.addEventListener('click', () => {
+  if (licTrialBtn.disabled) return;
+  licTrialBtn.disabled = true;
+  const label = licTrialBtn.textContent;
+  licTrialBtn.textContent = '正在申请试用…';
+  trialMsg = '正在连接授权服务器申请试用，请稍候…';
+  renderTrialNote();
+  let done = false;
+  const finish = (res) => {
+    if (done) return;
+    done = true;
+    licTrialBtn.disabled = false;
+    licTrialBtn.textContent = label;
+    if (res && res.ok) {
+      trialMsg = '';
+      licInput.value = '';
+      loadLicense();       // 后台已广播 apAuthChanged，这里再主动取一次权威状态
+      return;
+    }
+    let msg = (res && res.msg) || '试用申请失败，请稍后重试';
+    const reason = (res && res.reason) || '';
+    if (reason === 'trial-disabled') msg += '（作者可在授权站后台开启「允许试用」）';
+    else if (reason === 'trial-used') msg += '，请购买卡密或联系 ' + authorText();
+    else if (reason === 'clock-skew') msg += '，请开启系统「自动设置时间」后重试';
+    trialMsg = msg;
+    renderTrialNote();
+  };
+  try {
+    chrome.runtime.sendMessage({ type: 'apAuthTrial' }, (res) => {
+      void chrome.runtime.lastError;
+      finish(res || null);
+    });
+  } catch (e) { finish(null); }
+  setTimeout(() => finish({ ok: false, msg: '试用申请超时，请检查网络后重试' }), 25000);
 });
 
 // 后台心跳导致的授权变化（到期 / 强制下线 / 恢复在线）实时反映到弹窗

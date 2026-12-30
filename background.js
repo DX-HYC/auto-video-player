@@ -54,7 +54,7 @@ let lastAuthSnapshot = '';
 
 function authSnapshot(state) {
   if (!state) return '';
-  return [state.ok, state.mode, state.reason, state.msg, state.expireAt, state.source].join('|');
+  return [state.ok, state.mode, state.reason, state.msg, state.expireAt, state.source, state.isTrial].join('|');
 }
 
 function broadcastAuth(state) {
@@ -393,8 +393,18 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       let res;
       try { res = APOnlineClient ? await APOnlineClient.trial() : { ok: false, msg: '在线授权模块未加载' }; }
       catch (e) { res = { ok: false, msg: '试用异常：' + ((e && e.message) || e) }; }
-      if (res && res.ok) { try { await ensureOffscreen(); } catch (e) {} broadcastAuth(res.state || await currentAuthState()); }
-      try { sendResponse({ ok: !!(res && res.ok), msg: (res && res.msg) || '', state: (res && res.state) || await currentAuthState() }); } catch (e) {}
+      // v2.2.7：试用成功后与在线卡密激活一样，立刻拉起 5 秒心跳并广播状态，
+      // 让页面提示卡当场撤下、popup 显示「试用授权」，不必等下一个闹钟。
+      if (res && res.ok) {
+        try { await ensureOffscreen(); } catch (e) {}
+        try { await onHeartbeatTick(); } catch (e) {}
+        broadcastAuth(res.state || await currentAuthState());
+      }
+      try {
+        sendResponse({ ok: !!(res && res.ok), msg: (res && res.msg) || '',
+          reason: (res && res.reason) || '',
+          state: (res && res.state) || await currentAuthState() });
+      } catch (e) {}
     })();
     return true;
   }
@@ -433,10 +443,17 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   // 每分钟闹钟与 5 秒 Worker 节拍互为冗余，任一存活都能维持在线状态。
   (async () => {
     try {
-      if (!APOnlineClient) return;
-      const s = await APOnlineClient.loadState();
-      if (s && s.token) { await ensureOffscreen(); await onHeartbeatTick(); }
+      if (APOnlineClient) {
+        const s = await APOnlineClient.loadState();
+        if (s && s.token) { await ensureOffscreen(); await onHeartbeatTick(); }
+      }
     } catch (e) {}
+    // v2.2.5 ③：不管有没有在线令牌，都无条件重新核验并广播一次授权状态。
+    // 纯 AVP1 离线码用户没有 token，旧逻辑在这里直接 return、且 onHeartbeatTick
+    // 也不广播，导致页面一直开着不刷新时离线码到期仍继续工作。现在每分钟做一次
+    // 本地验签（Date.now() 判到期，零网络请求），状态一变就广播到所有标签页，
+    // broadcastAuth 的快照去重保证不会制造消息风暴；到期后 1 分钟内禁用全部标签页。
+    try { broadcastAuth(await currentAuthState()); } catch (e) {}
   })();
   readTabs((list) => {
     list.forEach((entry) => {
@@ -471,14 +488,14 @@ try {
 } catch (e) {}
 
 // Service Worker 每次被唤醒都做一次轻量恢复：已激活则确保心跳通道存在，
-// 未激活则只校验本地状态，不产生任何网络请求。
+// 未激活则只校验本地状态并广播（v2.2.5 ③），不产生任何网络请求。
 setTimeout(() => {
   (async () => {
     try {
-      if (!APOnlineClient) return;
+      if (!APOnlineClient) { broadcastAuth(await localOfflineState()); return; }
       const s = await APOnlineClient.loadState();
       if (s && s.token) { await ensureOffscreen(); await onHeartbeatTick(); }
-      else await currentAuthState();
+      else broadcastAuth(await currentAuthState());
     } catch (e) {}
   })();
 }, 0);

@@ -40,6 +40,16 @@
  * 且服务端没有明确 403/410 撤销，就一直放行；恢复联网后自动回到 online，
  * 无需重新输入卡密。JWT 与刷新令牌都过期时，用本地保存的卡密静默重新激活。
  *
+ * 【v2.2.6 服务器时间校准】所有请求的 timestamp 与本地状态时间基准统一用
+ * serverNow()（本机时间 + init.php / heartbeat.php 的 server_time 算出的偏移），
+ * 客户机系统时钟偏差不再导致「请求已过期（时间差异常）」；遇该类错误会强制重新
+ * init 同步并自动重试一次。偏移持久化在 state.serverTimeOffset，SW 重启后自动恢复。
+ *
+ * 【v2.2.5 到期自动禁用】上面的原则不等于「到期可以无限续命」：无论心跳是否新鲜，
+ * 每次状态判定都先过 localLicenseValidity()；本地期限超期 1 天仍未联网核验就停手，
+ * 不再把到期禁用完全押在服务端 410 上。心跳 200 也不再无条件清除 revoked ——
+ * 后台停用（403）解封后可自动恢复，到期（410）则必须服务端明确续期或重新激活。
+ *
  * 浏览器侧三个特殊处理（桌面 SDK 不需要考虑）：
  *   - WebCrypto 不支持 RSAES-PKCS1-v1_5「加密」（只支持 OAEP），这里用 BigInt 手写；
  *   - 浏览器拿不到 CPU/硬盘/MAC/主板序列号，用扩展安装 ID + 运行环境信息构造
@@ -80,9 +90,9 @@
     // 不再是可用性闸门。断网时长不决定授权是否有效。
     GRACE_MS: 5 * 60 * 1000,
     // 授权是否可用只看两件事：本地凭证是否仍在授权期限内、服务端是否明确撤销。
-    // 服务端返回过到期时间：到期后再给 7 天联网核验窗口（容忍客户端时钟偏差 /
-    // 服务端时区差异 / 刚好在到期日前后断网），超期才停手等待联网核验。
-    EXPIRE_VERIFY_GRACE_MS: 7 * 24 * 3600 * 1000,
+    // v2.2.5：到期后的联网核验窗口由 7 天收紧到 1 天（容忍客户端时钟偏差 /
+    // 服务端时区差异 / 刚好在到期日前后断网），超期即停手，心跳再新鲜也不放行。
+    EXPIRE_VERIFY_GRACE_MS: 1 * 24 * 3600 * 1000,
     // 服务端没返回到期时间时，从最后一次成功校验起算的兜底期限（够长，
     // 避免"未知期限"被误判成过期；联网后仍以服务端状态为准）。
     UNKNOWN_EXPIRE_MS: 90 * 24 * 3600 * 1000,
@@ -152,6 +162,8 @@
 
   /** 注入测试替身；传 null 可恢复默认环境 */
   function configure(overrides) {
+    serverClockOffset = 0;   // 换环境（测试 / SW 重载）不继承上一次的时钟偏移
+    serverClockAt = 0;
     injected = overrides ? Object.assign({
       storage: { get: async () => null, set: async () => {} },
       fetchFn: async () => ({ text: async () => '{}' }),
@@ -236,7 +248,8 @@
   }
 
   function stamp(signMode) {
-    const timestamp = String(Math.floor(env().now() / 1000));
+    // v2.2.6：时间戳必须用服务端校准时间，本机系统时钟偏差会被服务端判「请求已过期」
+    const timestamp = String(Math.floor(serverNow() / 1000));
     const nonce = randomHex(8);
     return { timestamp, nonce };
   }
@@ -342,14 +355,62 @@
     return base64FromBytes(concatBytes(blocks));
   }
 
+  // ---------- 服务器时间校准（v2.2.6） ----------
+  // init.php / heartbeat.php 返回的 server_time 是服务端权威时间（unix 秒）。
+  // activate / heartbeat / refresh / trial 的请求都要带 timestamp，服务端会校验
+  // 「请求时间 vs 服务器时间」的差值；客户机 NTP 未同步 / 手动改过系统时间时，
+  // 差个十几分钟就会直接回「请求已过期（时间差异常：NNNN秒）」，激活彻底失败。
+  // 这里把「服务端时间 - 本机时间」的偏移持久化，所有签名时间戳与本地状态时间
+  // 基准统一用 serverNow()，本机时钟偏差不再影响授权。
+  let serverClockOffset = 0;   // 毫秒：server_now = 本机 now + offset
+  let serverClockAt = 0;       // 上次同步时的本机时刻
+
+  function serverNow() {
+    return env().now() + serverClockOffset;
+  }
+
+  /** 用服务端返回的 server_time 校准；兼容秒 / 毫秒，异常值一律忽略 */
+  function syncServerTime(value, now) {
+    const n = Number(value);
+    if (!isFinite(n) || n <= 0) return 0;
+    const serverMs = n > 1e12 ? n : n * 1000;
+    const localMs = now == null ? env().now() : now;
+    const off = Math.round(serverMs - localMs);
+    if (Math.abs(off) > 10 * 365 * 24 * 3600 * 1000) return 0;
+    serverClockOffset = off;
+    serverClockAt = localMs;
+    return off;
+  }
+
+  /** 服务端「时间差异常」类错误（用于自动重新同步后重试） */
+  function isClockSkewResponse(r) {
+    if (!r) return false;
+    const t = String(r.message || r.msg || '');
+    return /时间差|请求已过期|时间戳|timestamp|时钟|系统时间/i.test(t);
+  }
+
   // ---------- 设备指纹 ----------
   async function loadState() {
     const s = await env().storage.get(CONFIG.STATE_KEY);
-    return (s && typeof s === 'object') ? s : {};
+    const st = (s && typeof s === 'object') ? s : {};
+    // Service Worker 被回收 / 模块重载后内存归零，从持久化状态恢复偏移
+    if (typeof st.serverTimeOffset === 'number' && isFinite(st.serverTimeOffset)) {
+      serverClockOffset = st.serverTimeOffset;
+      serverClockAt = Number(st.serverTimeAt) || 0;
+    } else {
+      serverClockOffset = 0;
+      serverClockAt = 0;
+    }
+    return st;
   }
 
   async function saveState(patch) {
     const s = Object.assign({}, await loadState(), patch);
+    // loadState() 会用旧 state 覆盖内存 offset，这里再按本次 patch 校正一次
+    if (patch && Object.prototype.hasOwnProperty.call(patch, 'serverTimeOffset')) {
+      serverClockOffset = Number(patch.serverTimeOffset) || 0;
+      serverClockAt = Number(patch.serverTimeAt) || env().now();
+    }
     await env().storage.set(CONFIG.STATE_KEY, s);
     return s;
   }
@@ -467,12 +528,19 @@
       lastOkAt: s.lastOkAt || 0,
       deviceId: s.deviceId || '',
       cloud: s.cloud || null,
+      isTrial: !!s.isTrial,
       offlineAvailable: !!(offlineResult && offlineResult.ok)
     };
     const hasOffline = !!(offlineResult && offlineResult.ok);
 
-    // 1) 心跳新鲜 → 在线
-    if (!s.revoked && s.token && s.lastOkAt && (now - s.lastOkAt) <= CONFIG.ONLINE_FRESH_MS) {
+    // v2.2.5 ①：本地期限判定是所有在线分支的前置条件，不再只在「心跳不新鲜」时才做。
+    // 过去心跳 17 秒内新鲜就直接 ok=true，完全不看 expireAt；只要 heartbeat.php 一直
+    // 返回 200，到期再久也照放。现在无论在线 / 断网都先过同一套期限规则。
+    const local = s.token ? localLicenseValidity(s, now) : { ok: false, reason: 'notoken' };
+
+    // 1) 心跳新鲜 + 本地凭证仍在授权期限（含 1 天核验窗口）→ 在线
+    if (!s.revoked && s.token && s.lastOkAt &&
+        (now - s.lastOkAt) <= CONFIG.ONLINE_FRESH_MS && local.ok) {
       Object.assign(out, {
         ok: true, mode: 'online', source: 'online', reason: 'ok',
         msg: '在线授权有效' + (s.expireAt ? ' · 到期 ' + fmtDateMs(s.expireAt) : '')
@@ -483,25 +551,27 @@
     // 2) 断网 / 服务器不可达：只要本地凭证还在授权期限内就继续放行。
     //    source 必须保持 'online' —— 后台据此维持 5 秒心跳通道，重连后自动恢复，
     //    否则一旦停掉心跳就再也不会有人把服务端状态同步回来。
-    if (!s.revoked && s.token) {
-      const local = localLicenseValidity(s, now);
-      if (local.ok) {
-        const age = now - (s.lastOkAt || 0);
-        const shortBreak = age <= CONFIG.GRACE_MS;
-        Object.assign(out, {
-          ok: true,
-          mode: shortBreak ? 'grace' : 'disconnected',
-          source: 'online',
-          reason: 'ok',
-          msg: shortBreak
-            ? '授权有效 · 网络短暂中断（联网后自动恢复，无需重新激活）'
-            : '授权有效 · 当前离线，联网后自动恢复，无需重新激活' +
-              (s.expireAt ? '（到期 ' + fmtDateMs(s.expireAt) + '）' : ''),
-          awaitingReconnect: true
-        });
-        return out;
-      }
-      // 本地期限已过且一直没能联网核验：此时才需要用户介入
+    if (local.ok) {
+      const age = now - (s.lastOkAt || 0);
+      const shortBreak = age <= CONFIG.GRACE_MS;
+      Object.assign(out, {
+        ok: true,
+        mode: shortBreak ? 'grace' : 'disconnected',
+        source: 'online',
+        reason: 'ok',
+        msg: shortBreak
+          ? '授权有效 · 网络短暂中断（联网后自动恢复，无需重新激活）'
+          : '授权有效 · 当前离线，联网后自动恢复，无需重新激活' +
+            (s.expireAt ? '（到期 ' + fmtDateMs(s.expireAt) + '）' : ''),
+        awaitingReconnect: true
+      });
+      return out;
+    }
+
+    // 本地期限已过（或长期未核验）且一直没能拿到服务端有效状态：需要用户介入。
+    // source 仍标 online，后台据此继续保留心跳通道，联网后由服务端给出权威结论。
+    if (s.token && !s.revoked) {
+      out.source = 'online';
       out.reason = local.reason;
       out.msg = '授权期限已过，请联网核验或联系作者续费';
     }
@@ -534,16 +604,17 @@
 
   async function getStatus() {
     const E = env();
-    const s = await loadState();
+    const s = await loadState();          // 同时恢复服务器时间偏移
+    const now = serverNow();
     let offline = null;
     try {
       const raw = await E.offlineKey();
       const L = E.license || getLicenseApi();
       if (raw && L && typeof L.verifyLicense === 'function') {
-        offline = L.verifyLicense(raw, '', E.now());
+        offline = L.verifyLicense(raw, '', now);
       }
     } catch (e) {}
-    return computeStatus(s, offline, E.now());
+    return computeStatus(s, offline, now);
   }
 
   // ---------- 接口封装 ----------
@@ -556,13 +627,20 @@
     if (r.code !== 200 || !r.data || !r.data.public_key) {
       throw new Error(errMsg(r, '获取服务器公钥失败'));
     }
-    await saveState({ publicKey: r.data.public_key, publicKeyAt: env().now() });
+    // v2.2.6：init.php 的 server_time 是最可靠的校准源，激活请求发出前就一定拿到
+    const patch = { publicKey: r.data.public_key, publicKeyAt: env().now() };
+    if (r.data.server_time != null) {
+      const off = syncServerTime(r.data.server_time, env().now());
+      patch.serverTimeOffset = off;
+      patch.serverTimeAt = env().now();
+    }
+    await saveState(patch);
     return r.data.public_key;
   }
 
   function parseExpire(data) {
     if (!data) return 0;
-    if (data.remain_seconds) return env().now() + Number(data.remain_seconds) * 1000;
+    if (data.remain_seconds) return serverNow() + Number(data.remain_seconds) * 1000;
     if (data.expire_time) {
       const ms = Date.parse(String(data.expire_time).replace(' ', 'T'));
       if (!isNaN(ms)) return ms;
@@ -592,14 +670,14 @@
 
     // 应急离线码：不联网，本地验签
     if (code.toUpperCase().indexOf('AVP1') === 0) {
-      const st = (L && L.verifyLicense) ? L.verifyLicense(code, '', E.now())
+      const st = (L && L.verifyLicense) ? L.verifyLicense(code, '', serverNow())
         : { ok: false, msg: '离线授权模块未加载' };
       if (!st.ok) return { ok: false, msg: st.msg, reason: st.reason };
       await saveOfflineKey(code);
       await saveState({ offlineKey: code });
       return {
         ok: true, msg: '应急离线授权已生效', mode: 'offline',
-        state: computeStatus(await loadState(), st, E.now())
+        state: computeStatus(await loadState(), st, serverNow())
       };
     }
 
@@ -632,6 +710,13 @@
     };
 
     let r = await doActivate(signMode);
+    // v2.2.6：服务端判「请求已过期 / 时间差异常」时，强制重新 init.php 同步服务器
+    // 时间，然后用校准后的 timestamp 自动重试一次（用户只需点一次激活）。
+    // 常见诱因：本机时钟比服务器快/慢十几分钟且未开自动同步。
+    if (isClockSkewResponse(r)) {
+      try { publicKey = await getPublicKey(true); } catch (e) { /* 原公钥仍可用 */ }
+      r = await doActivate(signMode);
+    }
     // 文档两种签名写法矛盾：首次失败且疑似验签问题时，自动换另一种再试一次
     if (r.code !== 200 && (r.code === 400 || r.code === 401 || /签名|sign/i.test(errMsg(r, '')))) {
       const alt = signMode === 'values' ? 'kv' : 'values';
@@ -641,6 +726,11 @@
 
     if (r.code !== 200 || !r.data || !r.data.token) {
       const msg = errMsg(r, '激活失败');
+      if (isClockSkewResponse(r)) {
+        return { ok: false, reason: 'clock-skew',
+          msg: '本机时间与授权服务器不一致（已自动校准重试仍未通过）：' + msg +
+            '。请在系统设置里开启「自动设置时间」后重试' };
+      }
       if (r.code === 423) return { ok: false, msg: '设备变更待审核：' + msg + '，请联系作者', reason: 'review' };
       if (r.code === 404) return { ok: false, msg: '授权码不存在或不属于本软件：' + msg, reason: 'notfound' };
       if (r.code === 410) return { ok: false, msg: '授权码已过期：' + msg, reason: 'expired' };
@@ -656,11 +746,11 @@
       deviceId: fp.deviceId,
       expireAt: parseExpire(d),
       remainDays: Number(d.remain_days) || 0,
-      lastOkAt: E.now(),
+      lastOkAt: serverNow(),
       revoked: false,
       revokedReason: '',
       revokedMsg: '',
-      activatedAt: E.now(),
+      activatedAt: serverNow(),
       authCode: code
     });
     return { ok: true, msg: '激活成功' + (d.remain_days ? ' · 剩余 ' + d.remain_days + ' 天' : ''), state: await getStatus() };
@@ -687,7 +777,7 @@
     await saveState({
       token: r.data.token,
       refreshToken: r.data.refresh_token || s.refreshToken,
-      lastOkAt: env().now()
+      lastOkAt: serverNow()
     });
     return { ok: true, msg: '令牌已刷新' };
   }
@@ -707,7 +797,7 @@
       return { ok: false, reason: 'nocode' };
     }
     if (!isAppKeyConfigured()) return { ok: false, reason: 'appkey' };
-    const now = E.now();
+    const now = serverNow();
     if (s.reverifyAt && (now - s.reverifyAt) < CONFIG.REVERIFY_MIN_MS) {
       return { ok: false, reason: 'throttled' };
     }
@@ -769,22 +859,50 @@
     }
 
     if (r.code !== 200) {
+      // v2.2.6：老版本升级后 state 里还没有时间偏移、或本机时钟后来漂了，
+      // 心跳也会被判「请求已过期」。此时强制 init.php 同步一次服务器时间，
+      // 下一拍（5 秒后）就能正常带回服务端状态；不撤销授权、不动 lastOkAt。
+      if (isClockSkewResponse(r)) {
+        try { await getPublicKey(true); } catch (e) {}
+      }
       // 429 过频 / 网络异常：不动 lastOkAt，宽限计时自然推进
       return { ok: false, msg: errMsg(r, '心跳失败'), state: await getStatus(), changed: false };
     }
 
     const d = r.data || {};
+    // v2.2.5 ①（续）：这里不再无条件写 revoked:false。一次 200 心跳只证明这条 token
+    // 还能被服务端接受，不等于「到期标记应当清除」；若 heartbeat.php 对过期卡仍返回
+    // 200，旧写法会把 410 刚写下的停用状态立刻抹掉，到期永远禁不掉。
     const patch = {
-      lastOkAt: E.now(),
-      revoked: false,
-      revokedReason: '',
-      revokedMsg: '',
+      lastOkAt: serverNow(),
       reverifyAt: 0,
       cloud: d.cloud || s.cloud || null
     };
+    // 每次成功心跳都顺带校准服务器时间，长期开机 / 时钟漂移也不会失准
+    if (d.server_time != null) {
+      patch.serverTimeOffset = syncServerTime(d.server_time, E.now());
+      patch.serverTimeAt = E.now();
+    }
     const exp = parseExpire(d);
     if (exp) patch.expireAt = exp;
     if (d.remain_seconds) patch.remainDays = Math.ceil(Number(d.remain_seconds) / 86400);
+
+    // 仅在服务端明确「已解封 / 已续期」时解除停用：
+    //   - banned（403 强制下线）：后台解封后本次 200 即自动恢复（最多等 1 分钟降频窗口）；
+    //   - expired（410 到期）：必须给出明确晚于本地旧期限的 expire_time 才算续费；
+    //     remain_seconds 每次心跳都会重算，不能作为续费依据。
+    //   - 其它未知撤销原因：保守保留，等用户重新激活 / reverify() 的 activate 成功响应。
+    let explicitExpiry = 0;
+    if (d.expire_time) {
+      const ms = Date.parse(String(d.expire_time).replace(' ', 'T'));
+      if (!isNaN(ms)) explicitExpiry = ms;
+    }
+    const renewed = explicitExpiry > serverNow() &&
+      explicitExpiry > (s.expireAt || 0) + CONFIG.EXPIRE_VERIFY_GRACE_MS;
+    if (s.revoked && (s.revokedReason === 'banned' ||
+        (s.revokedReason === 'expired' && renewed))) {
+      Object.assign(patch, { revoked: false, revokedReason: '', revokedMsg: '' });
+    }
     await saveState(patch);
     return { ok: true, msg: '在线', state: await getStatus(), changed: true };
   }
@@ -794,8 +912,9 @@
     const E = env();
     const s = await loadState();
     if (!s.token) return { ok: false, state: await getStatus() };
-    const stale = (E.now() - (s.lastOkAt || 0)) > CONFIG.ONLINE_FRESH_MS;
-    const nearExpiry = s.expireAt && (s.expireAt - E.now() < 60 * 60 * 1000);
+    const now = serverNow();
+    const stale = (now - (s.lastOkAt || 0)) > CONFIG.ONLINE_FRESH_MS;
+    const nearExpiry = s.expireAt && (s.expireAt - now < 60 * 60 * 1000);
     if (!stale && !nearExpiry) return { ok: true, state: await getStatus(), fresh: true };
     if (nearExpiry) await refresh();
     return heartbeat();
@@ -816,7 +935,11 @@
     return getStatus();
   }
 
-  /** 试用（每设备一次）；是否开放入口由前台决定 */
+  /**
+   * 试用（每设备一次）。v2.2.7：弹窗与页面提示卡提供入口，服务端是否开放、
+   * 试用时长、每设备一次的限制都由 trial.php 决定，客户端不自行判断。
+   * 与 activate 一致：先 init.php 校准服务器时间，签名模式自适应，时间差错误自动重试。
+   */
   async function trial() {
     if (!isAppKeyConfigured()) return { ok: false, msg: '插件尚未配置 AppKey', reason: 'appkey' };
     let publicKey;
@@ -824,24 +947,58 @@
     catch (e) { return { ok: false, msg: e.message, reason: 'network' }; }
     const fp = await buildFingerprint();
     const s0 = await loadState();
-    const mode = s0.signMode || CONFIG.SIGN_MODE;
-    const inner = signedBody(
-      { app_key: CONFIG.APP_KEY },
-      { fingerprint: { final: fp.final, components: fp.components }, device_info: deviceInfo() },
-      mode
-    );
-    let data;
-    try { data = rsaEncryptPkcs1(publicKey, JSON.stringify(inner)); }
-    catch (e) { return { ok: false, msg: 'RSA 加密失败：' + e.message }; }
-    const r = await post('trial.php', { app_key: CONFIG.APP_KEY, data: data });
+    let mode = s0.signMode || CONFIG.SIGN_MODE;
+
+    const doTrial = async (signMode) => {
+      const inner = signedBody(
+        { app_key: CONFIG.APP_KEY },
+        { fingerprint: { final: fp.final, components: fp.components }, device_info: deviceInfo() },
+        signMode
+      );
+      let data;
+      try { data = rsaEncryptPkcs1(publicKey, JSON.stringify(inner)); }
+      catch (e) { return { code: -1, message: 'RSA 加密失败：' + e.message }; }
+      return post('trial.php', { app_key: CONFIG.APP_KEY, data: data });
+    };
+
+    let r = await doTrial(mode);
+    // v2.2.6 时间校准在这条链路上同样生效，遇到时间差错误强制重新 init 后重试一次
+    if (isClockSkewResponse(r)) {
+      try { publicKey = await getPublicKey(true); } catch (e) { /* 原公钥仍可用 */ }
+      r = await doTrial(mode);
+    }
+    // 文档两种签名写法矛盾：疑似验签问题时自动换另一种再试一次
+    if (r.code !== 200 && (r.code === 400 || r.code === 401 || /签名|sign/i.test(errMsg(r, '')))) {
+      const alt = mode === 'values' ? 'kv' : 'values';
+      const r2 = await doTrial(alt);
+      if (r2.code === 200) { r = r2; mode = alt; await saveState({ signMode: alt }); }
+    }
+
     if (r.code !== 200 || !r.data || !r.data.token) {
-      return { ok: false, msg: errMsg(r, '试用申请失败'), reason: 'server' };
+      const msg = errMsg(r, '试用申请失败');
+      if (isClockSkewResponse(r)) {
+        return { ok: false, reason: 'clock-skew',
+          msg: '本机时间与授权服务器不一致（已自动校准重试仍未通过）：' + msg +
+            '。请在系统设置里开启「自动设置时间」后重试' };
+      }
+      // 未开放试用 / 应用被停用：给出可执行的说明，不要让用户对着英文错误码猜
+      if (r.code === 403 || /未开启|未开放|不允许|关闭试用|禁用试用/i.test(msg)) {
+        return { ok: false, msg: '当前未开放试用：' + msg, reason: 'trial-disabled' };
+      }
+      if (r.code === 409 || r.code === 423 ||
+          /已试用|试用过|只能试用一次|重复申请|已领取|已申请/i.test(msg)) {
+        return { ok: false, msg: '该设备已申请过试用：' + msg, reason: 'trial-used' };
+      }
+      if (r.code === 429) return { ok: false, msg: '操作过于频繁，请稍后再试', reason: 'ratelimit' };
+      if (r.code === 410) return { ok: false, msg: '卡密或应用已过期：' + msg, reason: 'expired' };
+      return { ok: false, msg: msg, reason: r.code < 0 ? 'network' : 'server' };
     }
     const d = r.data;
     await saveState({
       token: d.token, refreshToken: d.refresh_token || '', machineCode: fp.final,
-      deviceId: fp.deviceId, expireAt: parseExpire(d), lastOkAt: env().now(),
-      revoked: false, revokedReason: '', revokedMsg: '', activatedAt: env().now(), isTrial: true
+      deviceId: fp.deviceId, expireAt: parseExpire(d), lastOkAt: serverNow(),
+      revoked: false, revokedReason: '', revokedMsg: '', activatedAt: serverNow(),
+      signMode: mode, isTrial: true
     });
     return { ok: true, msg: '试用已开通', state: await getStatus() };
   }
@@ -851,6 +1008,6 @@
     calcSign, rsaEncryptPkcs1, parsePublicKey, buildFingerprint, deviceInfo,
     computeStatus, localLicenseValidity, sha256Hex,
     getStatus, getPublicKey, activate, heartbeat, refresh, reverify, ensureSession, trial, clear,
-    loadState, saveState, fmtDateMs
+    loadState, saveState, fmtDateMs, serverNow, syncServerTime, isClockSkewResponse
   };
 });

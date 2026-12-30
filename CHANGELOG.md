@@ -1,5 +1,77 @@
 # 更新日志
 
+### v2.2.7（2026-12-30）新增「申请试用」入口
+
+**用户反馈**：授权站后台已开启「允许试用」，但插件里看不到任何申请试用的地方。
+
+**根因**：试用协议其实早就接好了 —— `auth-online.js` 的 `trial()` 会走 `init.php` → RSA 加密的 `trial.php`，`background.js` 也有 `apAuthTrial` 消息处理；缺的只是**用户能点的入口**，弹窗和网页右下角提示卡里都只有「激活」输入框。实测 `trial.php` 在开启后返回 `200 · 试用激活成功 · token`，随后心跳 200，说明服务端与客户端协议都正常。
+
+**新增入口**
+
+- `popup.html` / `popup.js`：授权卡内增加「🎁 申请试用（每台设备一次）」次要按钮，**未授权时显示、授权后自动隐藏**；点击发 `apAuthTrial`，带处理中态、25 秒超时、失败原因提示（`trial-disabled` 未开放 / `trial-used` 已申请过 / `clock-skew` 系统时间偏差 / 服务端原文）与可重试。成功立即刷新授权状态；`isTrial` 时在授权详情里标出「试用授权」。
+- `content.js` / `content.css`：网页右下角「🔒 插件未授权」卡同样加入试用按钮；成功后 `applyAuthState()` 当场撤卡并 `boot()` 启动全部功能，无需刷新页面。激活与试用共用一个 busy 锁，避免并发请求。
+
+**链路加固（`auth-online.js` / `background.js`）**
+
+- `computeStatus()` 输出 `isTrial`，`authSnapshot()` 纳入该字段，试用状态变化能正确广播。
+- `trial()` 与 `activate()` 对齐：先 `init.php` 校准服务器时间、签名模式自适应、时间差错误强制重新同步并自动重试一次；`403` 未开放试用、`409/423` 或消息含「已试用」→ `trial-used`，429 过频、410 过期、网络异常各自给可执行提示；失败绝不写入 token。
+- 后台试用成功立刻 `ensureOffscreen()` + `onHeartbeatTick()` + `broadcastAuth()`（与在线卡密激活一致），并向前台回传 `reason`。
+
+**边界**：是否开放试用、试用时长、每设备一次的限制全部由 `trial.php` 决定，客户端不自行判断；未开放时按钮仍可见但会给出明确原因。纯 `AVP1` 离线码、断网可用、v2.2.5 到期禁用、v2.2.6 时间校准、网梯自愈层均未改动。
+
+**测试**：`tests/selftest_online.js` 新增 **27 项**断言（G5 试用链路：RSA 内层字段与签名复算、服务器校准时间戳、token/isTrial/试用期持久化、未开放/已试用错误分类、时间差自动重试；H 节弹窗/提示卡/样式/后台/状态机源码接线门禁）；真实服务端 `--trial` 自检通过；全量回归 `node tests/run-all.js` **469/469 通过**。
+
+### v2.2.6（2026-12-30）修复激活报「请求已过期（时间差异常：1320秒）」
+
+**用户反馈**：在卡片/弹窗里填入授权码点「激活」，提示「请求已过期（时间差异常：1320秒）」，无法激活。
+
+**根因**：V2 授权协议要求每个 `activate / heartbeat / refresh / trial` 请求都带 `timestamp`，服务端会校验它与服务器时间的差值（通常容差几分钟）。旧版 `stamp()` 直接用 `Date.now()` 生成时间戳；客户机 NTP 未同步或手动改过系统时间时，本机与服务器相差 22 分钟（1320 秒）就必然被拒，且心跳 / 刷新 / 试用也会连带失败。实测授权站 `init.php` 返回的 `server_time` 与标准时间一致，是可靠的校准源 —— 问题在客户端时钟，不在卡密、不在服务端。
+
+**修复：服务器时间校准（`auth-online.js`）**
+
+- 新增 `serverNow()` / `syncServerTime()`：`init.php` 与每次成功 `heartbeat.php` 返回的 `server_time`（unix 秒，兼容毫秒）换算出「服务端时间 − 本机时间」偏移，持久化到 `state.serverTimeOffset`；`loadState()` 在 Service Worker 被回收后自动恢复，`configure()` 换环境时清零，避免跨会话污染。
+- 所有请求签名时间戳统一走 `stamp() → serverNow()`：激活请求发出前 `getPublicKey()` 已先经 `init.php` 校准，因此**正常路径一次激活即成功**，无需用户调整系统时间。
+- 本地状态时间基准同样统一（`lastOkAt` / `activatedAt` / `parseExpire()` / `getStatus()` / `ensureSession()` / `reverify()` / 到期续期判定），避免 `expireAt` 与 `now` 分别用两套时钟造成误判到期；`content.js` 的降级判定也用 `serverTimeOffset` 校准。
+- **自动自愈**：遇「请求已过期 / 时间差异常 / 时间戳」类错误时，激活强制 `getPublicKey(true)` 重新同步服务器时间并自动重试一次；心跳遇到同类错误也强制同步一次，下一拍（5 秒后）即可恢复。老版本升级后 state 里还没有偏移的用户同样受益。
+- 若重试仍失败，给出明确原因 `clock-skew` 与「请在系统设置里开启自动设置时间」的提示，不再只丢一句服务端原文。
+
+**兼容与边界**
+
+- 服务端未返回 `server_time` 时偏移为 0，行为与旧版完全一致；异常值（非数字 / 超过 10 年）一律忽略。
+- 纯 `AVP1` 离线码用户不联网、不发起 `init.php`，验签仍按本机时间，行为不变。
+- v2.2.3 断网不重复授权、v2.2.5 到期自动禁用、双授权兼容、网梯自愈层均未改动。
+
+**测试**
+
+- `tests/selftest_online.js` 新增 **27 项**断言（G4 时间校准：本机快 22 分钟 + 服务端严格校验时间差、签名 timestamp 复算、偏移持久化与 SW 重启恢复、init 缺 server_time 时自动重试、升级后心跳自愈、错误文案识别、源码接线门禁）。
+- 全量回归 `node tests/run-all.js` **442/442 通过**。
+
+### v2.2.5（2026-12-30）授权到期自动禁用：补齐三个缺口
+
+**背景**：只读审查发现「在线通道确实是实时验证的（5 秒心跳 + 服务端 403/410 立即禁用），但授权一到期就自动禁用并不成立」。本次按确认的方案修 ① + ③，并把 ② 的核验窗口定为 **1 天**。
+
+**① 在线时本地期限判定不再被绕过（`auth-online.js`）**
+
+- `computeStatus()` 现在把 `localLicenseValidity()` 作为**所有在线分支的前置条件**：过去「心跳 17 秒内新鲜」直接 `ok:true`，完全不看 `expireAt`，只要 `heartbeat.php` 持续返回 200，本地期限过了 8 天也照样放行 —— 到期禁用实际完全押在服务端 410 上。现在心跳再新鲜，本地期限超出核验窗口也返回 `ok:false / expired-unverified`，`source` 仍保持 `online` 以免误停心跳通道。
+- `heartbeat()` 成功后**不再无条件写 `revoked:false`**。旧写法会把 410 刚写下的撤销状态在下一次 200 心跳里抹掉。现在区分：`revokedReason='banned'`（403 强制下线）→ 后台解封后 200 心跳自动恢复（仍是最多 1 分钟降频窗口）；`revokedReason='expired'` → 只有服务端明确给出「晚于本地旧期限的 `expire_time`」才视为续费并解除；`remain_seconds` 每次心跳重算，不作为续费依据。用户重新激活或 `reverify()` 走 `activate.php` 成功仍照常解除撤销。
+- 端到端效果（Node 实测）：到期 8 天 + 心跳 5 秒前 → `ok=false`（原来 `ok=true`）；服务端 410 → `ok=false`；410 + 有效 `AVP1` → `ok=true`（用户明确要求的兼容策略，不变）。
+
+**② 到期核验窗口 7 天 → 1 天**
+
+- `CONFIG.EXPIRE_VERIFY_GRACE_MS`、`content.js` 的 `LOCAL_EXPIRE_VERIFY_GRACE_MS` 同步收紧到 1 天，容忍客户端时钟偏差 / 时区差异 / 卡在到期日前后的断网，但不再多放行 6 天；前台降级判定与后台保持一致。`UNKNOWN_EXPIRE_MS`（服务端未给期限时 90 天兜底）与断网可用性原则不变。
+
+**③ 1 分钟闹钟无条件核验并广播（`background.js`）**
+
+- 过去纯 `AVP1` 离线码用户没有 token，1 分钟 alarm 直接 `return`、`onHeartbeatTick()` 也不广播；离线码虽每次 `verifyLicense()` 都用 `Date.now()` 判到期，却只在页面/popup 重新查询时才被调用，页面一直开着不刷新就会继续工作。现在 alarm **无条件**做一次 `currentAuthState()` + `broadcastAuth()`（纯离线码用户零网络请求，只是本地验签），`broadcastAuth` 的快照去重保证没有消息风暴；到期后 1 分钟内所有标签页收到 `apAuthChanged` 并进入待命。
+- SW 每次唤醒的无 token 分支也补上广播；有 token 分支的心跳 / 离屏通道逻辑完全不变，v2.2.3「断网不重复授权」的修复未受影响。
+
+**测试**
+
+- `tests/selftest_online.js` 新增 **24 项**断言（G3 到期自动禁用 + 撤销恢复守卫，H 源码接线门禁），并更新受 1 天窗口影响的旧断言。
+- 全量回归 `node tests/run-all.js` **415/415 通过**（含网梯冻结门禁 20/20、网梯自愈 68/68）。
+
+**剩余依赖（需在授权站后台确认）**：`heartbeat.php` 在卡密到期后是否真的返回 410，以及 `remain_seconds` 是否随时间递减。若服务端对过期卡仍返回 200 且 `remain_seconds` 为固定正值，`parseExpire()` 会把 `expireAt` 每次往后推，客户端的独立兜底会被绕过 —— 这一点不受本次客户端改动控制。
+
 ### v2.2.4（2026-11-20）优化网梯平台「偶尔无法自动连播」
 
 **用户反馈**：网梯科技平台偶尔出现播完不跳、跳了不播、或反复停在同一节课。

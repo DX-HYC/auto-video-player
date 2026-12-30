@@ -411,6 +411,21 @@
   cursor: pointer;
 }
 #ap-license-card .ap-lic-btn:hover { background: #b31d27; }
+/* v2.2.7 申请试用：与「激活」并列的次要入口，不抢主按钮视觉 */
+#ap-license-card .ap-lic-trial-row { margin-top: 8px; }
+#ap-license-card .ap-lic-trial-btn {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  border: 1px solid #d1242f;
+  border-radius: 6px;
+  background: #fff5f5;
+  color: #b31d27;
+  font: 600 12px/1.5 -apple-system, "Microsoft YaHei", "PingFang SC", sans-serif;
+  cursor: pointer;
+}
+#ap-license-card .ap-lic-trial-btn:hover { background: #ffe9e9; }
+#ap-license-card .ap-lic-trial-btn:disabled { opacity: .6; cursor: wait; }
 #ap-license-card .ap-lic-foot {
   margin-top: 6px;
   font-size: 10px;

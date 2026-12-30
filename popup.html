@@ -115,6 +115,23 @@
       text-decoration: underline;
     }
     .lic-clear:hover { background: none; color: #96281b; }
+    /* 申请试用：未授权时与激活框并列的次入口，服务端是否开放由 trial.php 决定 */
+    .lic-trial { margin-top: 8px; }
+    .lic-trial[hidden] { display: none; }
+    .lic-trial-btn {
+      width: 100%;
+      margin-top: 0;
+      padding: 7px;
+      border: 1px solid #2f81f7;
+      border-radius: 6px;
+      background: #f0f6ff;
+      color: #1a5fc8;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .lic-trial-btn:hover { background: #e2eeff; }
+    .lic-trial-btn:disabled { opacity: .6; cursor: wait; }
+    .lic-trial-note { font-size: 11px; color: #888; margin-top: 5px; line-height: 1.5; word-break: break-all; }
   </style>
 </head>
 <body>
@@ -127,6 +144,10 @@
         <button class="lic-btn" id="licActivate">激活</button>
       </div>
       <div class="lic-meta" id="licMeta"></div>
+      <div class="lic-trial" id="licTrialRow" hidden>
+        <button class="lic-trial-btn" id="licTrial">🎁 申请试用（每台设备一次）</button>
+        <div class="lic-trial-note" id="licTrialNote">还没有卡密？可先申请试用，体验全部功能。</div>
+      </div>
     </div>
     <div class="row"><span>总开关</span><input type="checkbox" id="enabled"></div>
     <div class="plat-title">平台启停</div>
